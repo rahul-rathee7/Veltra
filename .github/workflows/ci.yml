@@ -1,0 +1,85 @@
+name: Veltro CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: veltro
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d veltro"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://veltro_app:veltro_app_dev@localhost:5432/veltro
+      DATABASE_MIGRATION_URL: postgresql+asyncpg://veltro_owner:veltro_owner_dev@localhost:5432/veltro
+      TEST_APP_DATABASE_URL: postgresql+asyncpg://veltro_app:veltro_app_dev@localhost:5432/veltro
+      TEST_OWNER_DATABASE_URL: postgresql+asyncpg://veltro_owner:veltro_owner_dev@localhost:5432/veltro
+      TEST_REDIS_URL: redis://localhost:6379/15
+      REDIS_URL: redis://localhost:6379/0
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Lint & format check (ruff)
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Strict static typing (mypy)
+        run: uv run mypy app tests
+
+      - name: Bootstrap DB roles (veltro_owner & veltro_app NOBYPASSRLS)
+        env:
+          PGPASSWORD: postgres_ci_password
+        run: psql -h 127.0.0.1 -U postgres -d veltro -f scripts/init_db.sql
+
+      - name: Generate ephemeral CI crypto keys & run Alembic migrations
+        run: |
+          uv run python scripts/keygen.py > .env
+          echo "DATABASE_URL=$DATABASE_URL" >> .env
+          echo "DATABASE_MIGRATION_URL=$DATABASE_MIGRATION_URL" >> .env
+          echo "REDIS_URL=$REDIS_URL" >> .env
+          uv run alembic upgrade head
+
+      - name: Run full pytest suite (unit + RLS + auth + RBAC + concurrency + webhooks)
+        run: uv run pytest -v
+
+      - name: Verify multi-stage Docker image builds
+        run: docker build -t veltro-api:ci .

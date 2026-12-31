@@ -1,0 +1,111 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: veltro-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: veltro
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:-postgres_dev}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init_db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d veltro"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - veltro_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: veltro-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_HOST_PORT:-6380}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - veltro_net
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: veltro-mailpit
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_SMTP_HOST_PORT:-1125}:1025"  # SMTP
+      - "${MAILPIT_UI_HOST_PORT:-8125}:8025"    # Web UI
+    networks:
+      - veltro_net
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veltro-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://veltro_app:veltro_app_dev@postgres:5432/veltro
+      DATABASE_MIGRATION_URL: postgresql+asyncpg://veltro_owner:veltro_owner_dev@postgres:5432/veltro
+      REDIS_URL: redis://redis:6379/0
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+    ports:
+      - "${API_HOST_PORT:-8000}:8000"
+    volumes:
+      - ./app:/app/app
+      - ./alembic:/app/alembic
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - veltro_net
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: veltro-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://veltro_app:veltro_app_dev@postgres:5432/veltro
+      DATABASE_MIGRATION_URL: postgresql+asyncpg://veltro_owner:veltro_owner_dev@postgres:5432/veltro
+      REDIS_URL: redis://redis:6379/0
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+    volumes:
+      - ./app:/app/app
+    command: ["arq", "app.workers.settings.WorkerSettings"]
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - veltro_net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  veltro_net:
+    driver: bridge
